@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-VERSION="1.11.0"
+VERSION="1.12.0"
 if [ $# -ne 1 ]; then
     # print version
     echo "v$VERSION"
@@ -13,6 +13,38 @@ cd "$(dirname "$0")"
 
 VMNAME=$1
 UUID=""
+
+# The Xcode DMGs every VM gets, from IMAGES_PATH (default ~/images). The default is the set of the
+# macOS VM image this version of the script ships with; a runner dir can name another set in a
+# runner.env next to this script (XCODE_VERSIONS="26.6 27.0", IMAGES_PATH=...), which also wins
+# over the environment. The file is read as KEY=value lines, never run as shell.
+XCODE_VERSIONS="${XCODE_VERSIONS:-26.6 27.0 27.1 27.2 27.3}"
+IMAGES_PATH="${IMAGES_PATH:-$HOME/images}"
+if [ -f runner.env ]; then
+    # || [ -n "$key" ]: a last line without a newline still counts.
+    while IFS='=' read -r key value || [ -n "$key" ]; do
+        value="${value%\"}"
+        value="${value#\"}"
+        case "$key" in
+        XCODE_VERSIONS) XCODE_VERSIONS="$value" ;;
+        IMAGES_PATH) IMAGES_PATH="$value" ;;
+        esac
+    done <runner.env
+fi
+for version in ${XCODE_VERSIONS//,/ }; do
+    if ! [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+        echo "XCODE_VERSIONS must be major.minor versions (got '$version')" >&2
+        exit 1
+    fi
+done
+if [ -z "${XCODE_VERSIONS//[ ,]/}" ]; then
+    echo "XCODE_VERSIONS is empty: name the Xcode set of the VM image (e.g. XCODE_VERSIONS=\"26.6 27.0\")" >&2
+    exit 1
+fi
+# The clones this script makes are "<vm>-<uuid>". Matched as the exact prefix plus a uuid, so the
+# clones of "vm01.build-automation" are never taken for those of "vm01.build" (and the dots of the name
+# are not regex wildcards).
+UUID_RE="[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 # at the start of the script, clean up any old state files.  if a user wants to
 # run multiple copies of this at once, each copy should deposit their own
@@ -34,14 +66,12 @@ function log() {
     echo "$(date) $1"
 }
 
+# Ephemeral VMs always run without a window.
 function getTartCmd() {
-    local xcodePath="$HOME/images"
-
-    local command="tart run $VMNAME-$UUID"
-    command=${command}" --disk=$xcodePath/xcode.26.6.dmg:ro"
-    command=${command}" --disk=$xcodePath/xcode.27.0.dmg:ro"
-    command=${command}" --disk=$xcodePath/xcode.27.1.dmg:ro"
-    command=${command}" --disk=$xcodePath/xcode.27.2.dmg:ro"
+    local command="tart run $VMNAME-$UUID" version
+    for version in ${XCODE_VERSIONS//,/ }; do
+        command=${command}" --disk=$IMAGES_PATH/xcode.$version.dmg:ro"
+    done
     command=${command}" --no-graphics"
 
     echo "$command"
@@ -102,7 +132,7 @@ function waitForTart () {
 function cleanupOrphans () {
     # Anchored, so a shell or a log viewer whose arguments merely contain this
     # text is not mistaken for a running VM.
-    if pgrep -f "^(.*/)?tart run ${VMNAME}-" >/dev/null 2>&1; then
+    if pgrep -f "^(.*/)?tart run ${VMNAME//./\\.}-${UUID_RE}( |$)" >/dev/null 2>&1; then
         log "A tart process for ${VMNAME} is already running, skipping orphan cleanup."
         return 0
     fi
@@ -114,7 +144,8 @@ function cleanupOrphans () {
         tart delete "$orphan" || log "Could not delete ${orphan}"
     # Only names run.sh itself creates (<vm>-<uuid>), never another base VM
     # such as "vm01-old".
-    done < <(tart list 2>/dev/null | awk -v pat="^${VMNAME}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" '$2 ~ pat {print $2}')
+    done < <(tart list 2>/dev/null | awk -v vm="$VMNAME-" -v re="^${UUID_RE}$" \
+        'index($2, vm) == 1 && substr($2, length(vm) + 1) ~ re {print $2}')
 }
 
 # launchd starts this very early at boot, before the host has working outbound
